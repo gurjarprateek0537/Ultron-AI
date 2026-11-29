@@ -1,9 +1,8 @@
-name: Build ULTRON APK
+name: Build ULTRON Android APK
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -18,8 +17,7 @@ jobs:
   build:
     name: Extract, test and build ULTRON
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-
+    timeout-minutes: 100
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
@@ -33,30 +31,26 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Locate, validate and extract ULTRON source ZIP
+      - name: Locate, validate and extract the single ULTRON source ZIP
         shell: bash
         run: |
           set -euo pipefail
 
-          # Keep accepting the repository filename used by this project.
-          # The archive's internal app version is read separately below.
-          SOURCE_ZIP="ULTRON-1.5.2-FINAL-SOURCE.zip"
-          if [[ ! -f "$SOURCE_ZIP" ]]; then
-            mapfile -t CANDIDATES < <(find . -maxdepth 1 -type f \
-              \( -iname 'ULTRON-1.5.2*.zip' -o -iname 'ULTRON-1.5.3*.zip' \) -print | sort)
-            if [[ "${#CANDIDATES[@]}" -ne 1 ]]; then
-              echo "Expected $SOURCE_ZIP or exactly one ULTRON 1.5.2/1.5.3 source ZIP in the repository root."
-              echo "ZIP files found:"
-              find . -maxdepth 1 -type f -iname '*.zip' -print | sort || true
-              exit 1
-            fi
-            SOURCE_ZIP="${CANDIDATES[0]}"
+          # The filename in the repository may remain ULTRON-1.5.2-FINAL-SOURCE.zip.
+          # The actual Android version is always read from app/build.gradle.kts below.
+          mapfile -t SOURCE_ZIPS < <(find . -maxdepth 1 -type f -iname 'ULTRON*.zip' -print | sort)
+          if [[ "${#SOURCE_ZIPS[@]}" -ne 1 ]]; then
+            echo "Expected exactly one ULTRON*.zip in the repository root; found ${#SOURCE_ZIPS[@]}."
+            printf '%s\n' "${SOURCE_ZIPS[@]}"
+            exit 1
           fi
 
+          SOURCE_ZIP="${SOURCE_ZIPS[0]}"
           echo "Using source archive: $SOURCE_ZIP"
           unzip -t "$SOURCE_ZIP"
 
@@ -65,14 +59,11 @@ jobs:
           mkdir -p "$PROJECT_DIR"
           unzip -q "$SOURCE_ZIP" -d "$PROJECT_DIR"
 
-          # Project files may be at the ZIP root or inside one enclosing folder.
           if [[ ! -f "$PROJECT_DIR/settings.gradle.kts" && ! -f "$PROJECT_DIR/settings.gradle" ]]; then
-            mapfile -t SETTINGS_FILES < <(find "$PROJECT_DIR" -mindepth 2 -maxdepth 4 \
-              -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print)
+            mapfile -t SETTINGS_FILES < <(find "$PROJECT_DIR" -mindepth 2 -maxdepth 4 -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print)
             if [[ "${#SETTINGS_FILES[@]}" -ne 1 ]]; then
               echo "Could not identify exactly one Gradle project root after extraction."
-              find "$PROJECT_DIR" -maxdepth 4 -type f \
-                \( -name settings.gradle.kts -o -name settings.gradle -o -name build.gradle.kts \) -print
+              find "$PROJECT_DIR" -maxdepth 4 -type f \( -name settings.gradle.kts -o -name settings.gradle -o -name build.gradle.kts \) -print
               exit 1
             fi
             PROJECT_DIR="$(dirname "${SETTINGS_FILES[0]}")"
@@ -81,6 +72,7 @@ jobs:
           test -f "$PROJECT_DIR/settings.gradle.kts" || test -f "$PROJECT_DIR/settings.gradle"
           test -f "$PROJECT_DIR/build.gradle.kts" || test -f "$PROJECT_DIR/build.gradle"
           test -f "$PROJECT_DIR/app/build.gradle.kts" || test -f "$PROJECT_DIR/app/build.gradle"
+          test -f "$PROJECT_DIR/app/src/main/cpp/CMakeLists.txt"
 
           echo "ULTRON_PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Extracted project root: $PROJECT_DIR"
@@ -89,9 +81,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
-          # Accept licenses non-interactively; the pipe may close early after all
-          # licenses are accepted, so intentionally tolerate its SIGPIPE status.
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
 
           for attempt in 1 2 3; do
@@ -101,10 +90,9 @@ jobs:
               "platform-tools" \
               "ndk;27.2.12479018" \
               "cmake;3.22.1"; then
-              echo "Android SDK packages installed."
+              echo "Android SDK, NDK and CMake packages installed."
               exit 0
             fi
-
             if [[ "$attempt" -lt 3 ]]; then
               echo "SDK package installation failed; retrying in $((attempt * 20)) seconds."
               sleep $((attempt * 20))
@@ -119,7 +107,7 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Verify Gradle configuration and detect app version
+      - name: Verify project configuration and detect internal app version
         shell: bash
         run: |
           set -euo pipefail
@@ -130,15 +118,14 @@ jobs:
           test -f "$APP_GRADLE"
           test -f "$ROOT_GRADLE"
 
-          # Do NOT hard-code 1.5.2 here: the uploaded ZIP may be named 1.5.2
-          # while its actual app version is 1.5.3 (or a later patch version).
           APP_VERSION="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$APP_GRADLE" | head -n 1)"
-          if [[ -z "$APP_VERSION" ]]; then
-            echo "Could not read versionName from $APP_GRADLE"
+          APP_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$APP_GRADLE" | head -n 1)"
+          if [[ -z "$APP_VERSION" || -z "$APP_CODE" ]]; then
+            echo "Could not detect versionName and versionCode from $APP_GRADLE."
             exit 1
           fi
           if [[ ! "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]; then
-            echo "Unexpected app versionName: $APP_VERSION"
+            echo "Unexpected Android versionName: $APP_VERSION"
             exit 1
           fi
 
@@ -146,59 +133,32 @@ jobs:
           grep -Fq 'ndkVersion = "27.2.12479018"' "$APP_GRADLE"
           grep -Fq 'version "8.7.3"' "$ROOT_GRADLE"
           grep -Fq 'version "2.0.21"' "$ROOT_GRADLE"
-          test -f "app/src/main/cpp/CMakeLists.txt"
-
-          echo "ULTRON_APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
-          echo "Detected ULTRON app version: $APP_VERSION"
           java -version
           gradle --version
+
+          echo "ULTRON_APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+          echo "ULTRON_APP_CODE=$APP_CODE" >> "$GITHUB_ENV"
+          echo "Detected ULTRON $APP_VERSION (versionCode $APP_CODE)."
 
       - name: Run JVM unit tests
         shell: bash
         run: |
           set -euo pipefail
           cd "$ULTRON_PROJECT_DIR"
-
-          for attempt in 1 2 3; do
-            if gradle --no-daemon --stacktrace --max-workers=2 :app:testDebugUnitTest; then
-              echo "Unit tests passed."
-              exit 0
-            fi
-            if [[ "$attempt" -lt 3 ]]; then
-              echo "Unit tests failed; retrying in $((attempt * 30)) seconds."
-              sleep $((attempt * 30))
-            fi
-          done
-
-          echo "Unit tests failed after 3 attempts."
-          exit 1
+          gradle --no-daemon --stacktrace --max-workers=2 :app:testDebugUnitTest
 
       - name: Build ULTRON debug APK
         shell: bash
         run: |
           set -euo pipefail
           cd "$ULTRON_PROJECT_DIR"
-
-          for attempt in 1 2 3; do
-            if gradle --no-daemon --stacktrace --max-workers=2 :app:assembleDebug; then
-              echo "APK assembly succeeded."
-              exit 0
-            fi
-            if [[ "$attempt" -lt 3 ]]; then
-              echo "APK build failed; retrying in $((attempt * 30)) seconds."
-              sleep $((attempt * 30))
-            fi
-          done
-
-          echo "APK build failed after 3 attempts."
-          exit 1
+          gradle --no-daemon --stacktrace --max-workers=2 :app:assembleDebug
 
       - name: Verify APK and generate SHA-256 checksum
         shell: bash
         run: |
           set -euo pipefail
           cd "$ULTRON_PROJECT_DIR"
-
           APK="app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK"
           OUTPUT_DIR="$RUNNER_TEMP/ultron-build-output"
@@ -206,8 +166,7 @@ jobs:
           mkdir -p "$OUTPUT_DIR"
           cp "$APK" "$OUTPUT_DIR/ULTRON-${ULTRON_APP_VERSION}-debug.apk"
           cd "$OUTPUT_DIR"
-          sha256sum "ULTRON-${ULTRON_APP_VERSION}-debug.apk" \
-            | tee "ULTRON-${ULTRON_APP_VERSION}-debug.apk.sha256"
+          sha256sum "ULTRON-${ULTRON_APP_VERSION}-debug.apk" | tee "ULTRON-${ULTRON_APP_VERSION}-debug.apk.sha256"
           ls -lh
 
       - name: Collect unit-test reports
@@ -215,22 +174,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          REPORT_SOURCE="$ULTRON_PROJECT_DIR/app/build/reports/tests/testDebugUnitTest"
           REPORT_OUTPUT="$RUNNER_TEMP/ultron-test-reports"
           rm -rf "$REPORT_OUTPUT"
           mkdir -p "$REPORT_OUTPUT"
-          if [[ -d "$REPORT_SOURCE" ]]; then
+          REPORT_SOURCE=""
+          if [[ -n "${ULTRON_PROJECT_DIR:-}" ]]; then
+            REPORT_SOURCE="$ULTRON_PROJECT_DIR/app/build/reports/tests/testDebugUnitTest"
+          fi
+          if [[ -n "$REPORT_SOURCE" && -d "$REPORT_SOURCE" ]]; then
             cp -a "$REPORT_SOURCE/." "$REPORT_OUTPUT/"
-            echo "Unit-test reports collected."
+            echo "Gradle unit-test reports collected."
           else
-            echo "No Gradle test report directory was produced."
+            echo "No Gradle unit-test report was produced (the test task may not have started)."
           fi
 
       - name: Upload unit-test reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ULTRON-${{ env.ULTRON_APP_VERSION || 'build' }}-unit-test-reports
+          name: ULTRON-${{ env.ULTRON_APP_VERSION || 'unknown' }}-unit-test-reports
           path: ${{ runner.temp }}/ultron-test-reports/
           if-no-files-found: ignore
           retention-days: 14
