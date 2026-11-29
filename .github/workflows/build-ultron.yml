@@ -1,4 +1,4 @@
-name: Build ULTRON Android APK 
+name: Build ULTRON Android APK
 
 on:
   push:
@@ -26,12 +26,14 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      # The Gradle project is inside the ZIP, not in the checkout root.
+      # Do not enable setup-java's Gradle cache here: it scans before extraction.
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
+          cache: none
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
@@ -40,12 +42,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
-          # The filename in the repository may remain ULTRON-1.5.2-FINAL-SOURCE.zip.
-          # The actual Android version is always read from app/build.gradle.kts below.
           mapfile -t SOURCE_ZIPS < <(find . -maxdepth 1 -type f -iname 'ULTRON*.zip' -print | sort)
           if [[ "${#SOURCE_ZIPS[@]}" -ne 1 ]]; then
-            echo "Expected exactly one ULTRON*.zip in the repository root; found ${#SOURCE_ZIPS[@]}."
+            echo "Expected exactly one ULTRON*.zip in repository root; found ${#SOURCE_ZIPS[@]}"
             printf '%s\n' "${SOURCE_ZIPS[@]}"
             exit 1
           fi
@@ -54,26 +53,22 @@ jobs:
           echo "Using source archive: $SOURCE_ZIP"
           unzip -t "$SOURCE_ZIP"
 
-          PROJECT_DIR="$RUNNER_TEMP/ultron-source"
-          rm -rf "$PROJECT_DIR"
-          mkdir -p "$PROJECT_DIR"
-          unzip -q "$SOURCE_ZIP" -d "$PROJECT_DIR"
+          EXTRACT_DIR="$RUNNER_TEMP/ultron-source"
+          rm -rf "$EXTRACT_DIR"
+          mkdir -p "$EXTRACT_DIR"
+          unzip -q "$SOURCE_ZIP" -d "$EXTRACT_DIR"
 
-          if [[ ! -f "$PROJECT_DIR/settings.gradle.kts" && ! -f "$PROJECT_DIR/settings.gradle" ]]; then
-            mapfile -t SETTINGS_FILES < <(find "$PROJECT_DIR" -mindepth 2 -maxdepth 4 -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print)
-            if [[ "${#SETTINGS_FILES[@]}" -ne 1 ]]; then
-              echo "Could not identify exactly one Gradle project root after extraction."
-              find "$PROJECT_DIR" -maxdepth 4 -type f \( -name settings.gradle.kts -o -name settings.gradle -o -name build.gradle.kts \) -print
-              exit 1
-            fi
-            PROJECT_DIR="$(dirname "${SETTINGS_FILES[0]}")"
+          mapfile -t SETTINGS_FILES < <(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 5 -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print)
+          if [[ "${#SETTINGS_FILES[@]}" -ne 1 ]]; then
+            echo "Expected exactly one Gradle settings file in extracted ZIP; found ${#SETTINGS_FILES[@]}"
+            find "$EXTRACT_DIR" -maxdepth 5 -type f \( -name settings.gradle.kts -o -name settings.gradle -o -name build.gradle.kts -o -name build.gradle \) -print
+            exit 1
           fi
 
-          test -f "$PROJECT_DIR/settings.gradle.kts" || test -f "$PROJECT_DIR/settings.gradle"
-          test -f "$PROJECT_DIR/build.gradle.kts" || test -f "$PROJECT_DIR/build.gradle"
-          test -f "$PROJECT_DIR/app/build.gradle.kts" || test -f "$PROJECT_DIR/app/build.gradle"
-          test -f "$PROJECT_DIR/app/src/main/cpp/CMakeLists.txt"
-
+          PROJECT_DIR="$(dirname "${SETTINGS_FILES[0]}")"
+          [[ -f "$PROJECT_DIR/build.gradle.kts" || -f "$PROJECT_DIR/build.gradle" ]]
+          [[ -f "$PROJECT_DIR/app/build.gradle.kts" || -f "$PROJECT_DIR/app/build.gradle" ]]
+          [[ -f "$PROJECT_DIR/app/src/main/cpp/CMakeLists.txt" ]]
           echo "ULTRON_PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Extracted project root: $PROJECT_DIR"
 
@@ -82,7 +77,6 @@ jobs:
         run: |
           set -euo pipefail
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
-
           for attempt in 1 2 3; do
             if sdkmanager --install \
               "platforms;android-35" \
@@ -94,25 +88,25 @@ jobs:
               exit 0
             fi
             if [[ "$attempt" -lt 3 ]]; then
-              echo "SDK package installation failed; retrying in $((attempt * 20)) seconds."
+              echo "SDK installation failed; retrying in $((attempt * 20)) seconds."
               sleep $((attempt * 20))
             fi
           done
-
           echo "Android SDK package installation failed after 3 attempts."
           exit 1
 
+      # Gradle caching is disabled because the project is extracted under RUNNER_TEMP.
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+          cache-disabled: true
 
       - name: Verify project configuration and detect internal app version
         shell: bash
         run: |
           set -euo pipefail
           cd "$ULTRON_PROJECT_DIR"
-
           APP_GRADLE="app/build.gradle.kts"
           ROOT_GRADLE="build.gradle.kts"
           test -f "$APP_GRADLE"
@@ -120,14 +114,8 @@ jobs:
 
           APP_VERSION="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$APP_GRADLE" | head -n 1)"
           APP_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$APP_GRADLE" | head -n 1)"
-          if [[ -z "$APP_VERSION" || -z "$APP_CODE" ]]; then
-            echo "Could not detect versionName and versionCode from $APP_GRADLE."
-            exit 1
-          fi
-          if [[ ! "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]; then
-            echo "Unexpected Android versionName: $APP_VERSION"
-            exit 1
-          fi
+          [[ -n "$APP_VERSION" && -n "$APP_CODE" ]] || { echo "Could not detect versionName/versionCode"; exit 1; }
+          [[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || { echo "Unexpected versionName: $APP_VERSION"; exit 1; }
 
           grep -Fq 'compileSdk = 35' "$APP_GRADLE"
           grep -Fq 'ndkVersion = "27.2.12479018"' "$APP_GRADLE"
@@ -135,7 +123,6 @@ jobs:
           grep -Fq 'version "2.0.21"' "$ROOT_GRADLE"
           java -version
           gradle --version
-
           echo "ULTRON_APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
           echo "ULTRON_APP_CODE=$APP_CODE" >> "$GITHUB_ENV"
           echo "Detected ULTRON $APP_VERSION (versionCode $APP_CODE)."
@@ -177,15 +164,12 @@ jobs:
           REPORT_OUTPUT="$RUNNER_TEMP/ultron-test-reports"
           rm -rf "$REPORT_OUTPUT"
           mkdir -p "$REPORT_OUTPUT"
-          REPORT_SOURCE=""
-          if [[ -n "${ULTRON_PROJECT_DIR:-}" ]]; then
-            REPORT_SOURCE="$ULTRON_PROJECT_DIR/app/build/reports/tests/testDebugUnitTest"
-          fi
-          if [[ -n "$REPORT_SOURCE" && -d "$REPORT_SOURCE" ]]; then
+          REPORT_SOURCE="${ULTRON_PROJECT_DIR:-}/app/build/reports/tests/testDebugUnitTest"
+          if [[ -n "${ULTRON_PROJECT_DIR:-}" && -d "$REPORT_SOURCE" ]]; then
             cp -a "$REPORT_SOURCE/." "$REPORT_OUTPUT/"
             echo "Gradle unit-test reports collected."
           else
-            echo "No Gradle unit-test report was produced (the test task may not have started)."
+            echo "No Gradle unit-test report was produced."
           fi
 
       - name: Upload unit-test reports
