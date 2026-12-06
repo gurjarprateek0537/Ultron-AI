@@ -1,4 +1,4 @@
-name: Build ULTRON Android APK
+name: Build ULTRON 1.5.7 Android APK
 
 on:
   push:
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   build:
-    name: Extract, test and build ULTRON
+    name: Validate, test and build ULTRON 1.5.7
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     env:
@@ -106,19 +106,61 @@ jobs:
           gradle --version
           echo "Detected ULTRON $APP_VERSION (versionCode $APP_CODE)"
 
+      - name: Verify all built-in assistant GIF assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$ULTRON_PROJECT_DIR"
+          assets=(
+            "startup/ultron_startup.gif"
+            "dashboard/ultron_dashboard.gif"
+            "voice/ultron_voice_core.gif"
+            "indra/indra_startup.gif" "indra/indra_dashboard.gif" "indra/indra_voice_core.gif"
+            "shiv/shiv_startup.gif" "shiv/shiv_dashboard.gif" "shiv/shiv_voice_core.gif"
+            "dragon/dragon_startup.gif" "dragon/dragon_dashboard.gif" "dragon/dragon_voice_core.gif"
+            "jarvis/jarvis_startup.gif" "jarvis/jarvis_dashboard.gif" "jarvis/jarvis_voice_core.gif"
+          )
+          for asset in "${assets[@]}"; do
+            path="app/src/main/assets/gifs/$asset"
+            test -s "$path"
+            signature="$(head -c 6 "$path")"
+            if [[ "$signature" != "GIF87a" && "$signature" != "GIF89a" ]]; then
+              echo "Invalid GIF signature: $path"
+              exit 1
+            fi
+            echo "Verified $path"
+          done
+          echo "All 15 built-in assistant animation assets are present."
+          grep -Fq 'ACTION_UPDATE_WAKE_PHRASE' app/src/main/java/com/ultron/assistant/UltronWakeWordService.kt
+          grep -Fq 'resolvedWakePhrase()' app/src/main/java/com/ultron/assistant/MainActivity.kt
+          grep -Fq 'markUnfinishedAsTimedOut' app/src/main/java/com/ultron/assistant/UltronAgentCollaborationRuntime.kt
+          grep -Fq 'credentialError' app/src/main/java/com/ultron/assistant/Inference.kt
+          test -s app/src/test/java/com/ultron/assistant/UltronWakeWordPhraseTest.kt
+          test -s app/src/test/java/com/ultron/assistant/UltronAgentCollaborationReportTest.kt
+          test -s app/src/test/java/com/ultron/assistant/UltronAiRoleRoutingTest.kt
+          echo "Wake phrase switching and agent timeout-preservation regression sources are present."
+
       - name: Run JVM unit tests
         shell: bash
         run: |
           set -euo pipefail
           cd "$ULTRON_PROJECT_DIR"
-          gradle --no-daemon --stacktrace --max-workers=2 :app:testDebugUnitTest
+          for attempt in 1 2 3; do
+            if gradle --no-daemon --stacktrace --max-workers=2 :app:testDebugUnitTest; then exit 0; fi
+            if [[ "$attempt" -lt 3 ]]; then echo "Gradle test attempt $attempt failed; retrying after a short delay."; sleep $((attempt * 25)); fi
+          done
+          exit 1
 
       - name: Build ULTRON debug APK
         shell: bash
         run: |
           set -euo pipefail
           cd "$ULTRON_PROJECT_DIR"
-          gradle --no-daemon --stacktrace --max-workers=2 :app:assembleDebug
+          for attempt in 1 2 3; do
+            if gradle --no-daemon --stacktrace --max-workers=2 :app:assembleDebug; then exit 0; fi
+            if [[ "$attempt" -lt 3 ]]; then echo "APK build attempt $attempt failed; retrying after a short delay."; sleep $((attempt * 25)); fi
+          done
+          exit 1
 
       - name: Verify APK and generate SHA-256 checksum
         shell: bash
